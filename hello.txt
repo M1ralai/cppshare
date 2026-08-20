@@ -1,0 +1,3 @@
+ls -la
+cd bin
+echo "Hello World"
