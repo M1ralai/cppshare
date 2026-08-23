@@ -1,4 +1,5 @@
 #include "network/upnp.hpp"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <chrono>
 #include <cstring>
@@ -8,6 +9,7 @@
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 #define SSDP_IP "239.255.255.250"
 #define SSDP_PORT 1900
@@ -15,10 +17,56 @@
 static std::string g_controlUrl = "";
 static std::string g_controlHost = "";
 static uint16_t g_controlPort = 0;
-static std::string g_serviceType =
-    "urn:schemas-upnp-org:service:WANIPConnection:1";
+static std::string g_serviceType = "";
 
-// Basit HTTP POST istegi atan yardimci fonksiyon
+static std::string HttpGet(const std::string &host, uint16_t port,
+                           const std::string &path) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0)
+    return "";
+
+  struct hostent *server = gethostbyname(host.c_str());
+  if (!server) {
+    close(fd);
+    return "";
+  }
+
+  struct sockaddr_in servAddr {};
+  servAddr.sin_family = AF_INET;
+  std::memcpy(&servAddr.sin_addr.s_addr, server->h_addr, server->h_length);
+  servAddr.sin_port = htons(port);
+
+  struct timeval tv {
+    2, 0
+  };
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+  if (connect(fd, (struct sockaddr *)&servAddr, sizeof(servAddr)) < 0) {
+    close(fd);
+    return "";
+  }
+
+  std::ostringstream ss;
+  ss << "GET " << path << " HTTP/1.1\r\n";
+  ss << "Host: " << host << ":" << port << "\r\n";
+  ss << "User-Agent: cppshare/1.0 UPnP/1.0\r\n";
+  ss << "Connection: close\r\n\r\n";
+
+  std::string req = ss.str();
+  send(fd, req.c_str(), req.length(), 0);
+
+  std::string response;
+  char buffer[4096];
+  ssize_t bytes = 0;
+  while ((bytes = recv(fd, buffer, sizeof(buffer) - 1, 0)) > 0) {
+    buffer[bytes] = '\0';
+    response += buffer;
+  }
+  close(fd);
+  return response;
+}
+
 static std::string HttpPost(const std::string &host, uint16_t port,
                             const std::string &path,
                             const std::string &soapAction,
@@ -38,9 +86,8 @@ static std::string HttpPost(const std::string &host, uint16_t port,
   std::memcpy(&servAddr.sin_addr.s_addr, server->h_addr, server->h_length);
   servAddr.sin_port = htons(port);
 
-  // 1 saniye timeout koy
   struct timeval tv {
-    1, 0
+    2, 0
   };
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -63,8 +110,8 @@ static std::string HttpPost(const std::string &host, uint16_t port,
   std::string req = ss.str();
   send(fd, req.c_str(), req.length(), 0);
 
-  char buffer[2048];
-  std::string response = "";
+  std::string response;
+  char buffer[4096];
   ssize_t bytes = 0;
   while ((bytes = recv(fd, buffer, sizeof(buffer) - 1, 0)) > 0) {
     buffer[bytes] = '\0';
@@ -75,14 +122,28 @@ static std::string HttpPost(const std::string &host, uint16_t port,
   return response;
 }
 
-// SSDP ile modemin UPnP Control URL'ini bulur
-static bool DiscoverRouter(std::string &outHost, uint16_t &outPort,
-                           std::string &outPath) {
+static bool ParseXmlTag(const std::string &xml, const std::string &tag,
+                        std::string &outValue) {
+  std::string openTag = "<" + tag + ">";
+  std::string closeTag = "</" + tag + ">";
+  size_t start = xml.find(openTag);
+  if (start == std::string::npos)
+    return false;
+  start += openTag.length();
+  size_t end = xml.find(closeTag, start);
+  if (end == std::string::npos)
+    return false;
+  outValue = xml.substr(start, end - start);
+  return true;
+}
+
+static bool DiscoverRouterAndService(std::string &outHost, uint16_t &outPort,
+                                     std::string &outControlUrl,
+                                     std::string &outServiceType) {
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0)
     return false;
 
-  // 2 saniye timeout
   struct timeval tv {
     2, 0
   };
@@ -106,13 +167,16 @@ static bool DiscoverRouter(std::string &outHost, uint16_t &outPort,
   sendto(fd, ssdpMsg.c_str(), ssdpMsg.length(), 0,
          (struct sockaddr *)&destAddr, sizeof(destAddr));
 
-  // Dogrudan varsayilan gateway'e (192.168.1.1) de tekil SSDP firlat
-  struct sockaddr_in gatewayAddr {};
-  gatewayAddr.sin_family = AF_INET;
-  gatewayAddr.sin_port = htons(SSDP_PORT);
-  inet_pton(AF_INET, "192.168.1.1", &gatewayAddr.sin_addr);
-  sendto(fd, ssdpMsg.c_str(), ssdpMsg.length(), 0,
-         (struct sockaddr *)&gatewayAddr, sizeof(gatewayAddr));
+  const char *commonGateways[] = {"192.168.1.1", "192.168.0.1", "192.168.2.1",
+                                  "10.0.0.1"};
+  for (const char *gw : commonGateways) {
+    struct sockaddr_in gwAddr {};
+    gwAddr.sin_family = AF_INET;
+    gwAddr.sin_port = htons(SSDP_PORT);
+    inet_pton(AF_INET, gw, &gwAddr.sin_addr);
+    sendto(fd, ssdpMsg.c_str(), ssdpMsg.length(), 0,
+           (struct sockaddr *)&gwAddr, sizeof(gwAddr));
+  }
 
   char buffer[4096];
   struct sockaddr_in senderAddr {};
@@ -122,16 +186,18 @@ static bool DiscoverRouter(std::string &outHost, uint16_t &outPort,
                            (struct sockaddr *)&senderAddr, &addrLen);
   close(fd);
 
-  if (bytes <= 0) {
+  if (bytes <= 0)
     return false;
-  }
+
   buffer[bytes] = '\0';
   std::string resp(buffer);
 
-  // LOCATION header'ini bul (orn: http://192.168.1.1:1780/rootDesc.xml)
   size_t locPos = resp.find("LOCATION:");
   if (locPos == std::string::npos) {
     locPos = resp.find("location:");
+  }
+  if (locPos == std::string::npos) {
+    locPos = resp.find("Location:");
   }
   if (locPos == std::string::npos)
     return false;
@@ -139,95 +205,151 @@ static bool DiscoverRouter(std::string &outHost, uint16_t &outPort,
   size_t start = resp.find("http://", locPos);
   if (start == std::string::npos)
     return false;
-  start += 7; // "http://" atla
+  start += 7;
 
   size_t end = resp.find("\r\n", start);
   std::string fullUrl = resp.substr(start, end - start);
 
+  std::string host;
+  uint16_t port = 80;
+  std::string descPath;
+
   size_t colon = fullUrl.find(':');
   size_t slash = fullUrl.find('/');
 
-  if (colon != std::string::npos && slash != std::string::npos) {
-    outHost = fullUrl.substr(0, colon);
-    outPort = std::stoi(fullUrl.substr(colon + 1, slash - colon - 1));
-    outPath = fullUrl.substr(slash);
+  if (colon != std::string::npos && slash != std::string::npos &&
+      colon < slash) {
+    host = fullUrl.substr(0, colon);
+    port = static_cast<uint16_t>(
+        std::stoi(fullUrl.substr(colon + 1, slash - colon - 1)));
+    descPath = fullUrl.substr(slash);
   } else if (slash != std::string::npos) {
-    outHost = fullUrl.substr(0, slash);
-    outPort = 80;
-    outPath = fullUrl.substr(slash);
+    host = fullUrl.substr(0, slash);
+    descPath = fullUrl.substr(slash);
   } else {
     return false;
   }
 
-  return true;
+  std::string descXml = HttpGet(host, port, descPath);
+  if (descXml.empty())
+    return false;
+
+  const std::vector<std::string> candidateServices = {
+      "urn:schemas-upnp-org:service:WANPPPConnection:1",
+      "urn:schemas-upnp-org:service:WANIPConnection:1",
+      "urn:schemas-upnp-org:service:WANIPConnection:2",
+      "urn:schemas-upnp-org:service:WANPPPConnection:2"};
+
+  for (const auto &st : candidateServices) {
+    size_t stPos = descXml.find(st);
+    if (stPos != std::string::npos) {
+      size_t svcStart = descXml.rfind("<service>", stPos);
+      size_t svcEnd = descXml.find("</service>", stPos);
+      if (svcStart != std::string::npos && svcEnd != std::string::npos) {
+        std::string svcBlock = descXml.substr(svcStart, svcEnd - svcStart);
+        std::string ctrlUrl;
+        if (ParseXmlTag(svcBlock, "controlURL", ctrlUrl)) {
+          if (!ctrlUrl.empty() && ctrlUrl[0] != '/') {
+            ctrlUrl = "/" + ctrlUrl;
+          }
+          outHost = host;
+          outPort = port;
+          outControlUrl = ctrlUrl;
+          outServiceType = st;
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
 }
 
-bool UPnP::ForwardPort(uint16_t port, const std::string &localIp,
+bool UPnP::ForwardPort(uint16_t &inoutPort, const std::string &localIp,
                        std::string &outPublicIp) {
-  std::string host, path;
+  std::string host, ctrlUrl, serviceType;
   uint16_t routerPort = 0;
 
-  if (!DiscoverRouter(host, routerPort, path)) {
+  if (!DiscoverRouterAndService(host, routerPort, ctrlUrl, serviceType)) {
     return false;
   }
 
   g_controlHost = host;
   g_controlPort = routerPort;
-  g_controlUrl = "/ctl/IPConn"; // Standart UPnP control path
+  g_controlUrl = ctrlUrl;
+  g_serviceType = serviceType;
 
-  // 1. Modeme Port Acma SOAP Emri Gonder
-  std::string soapAction = g_serviceType + "#AddPortMapping";
-  std::ostringstream body;
-  body << "<?xml version=\"1.0\"?>\r\n"
-       << "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
-          "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\r\n"
-       << "<s:Body>\r\n"
-       << "<u:AddPortMapping xmlns:u=\"" << g_serviceType << "\">\r\n"
-       << "  <NewRemoteHost></NewRemoteHost>\r\n"
-       << "  <NewExternalPort>" << port << "</NewExternalPort>\r\n"
-       << "  <NewProtocol>UDP</NewProtocol>\r\n"
-       << "  <NewInternalPort>" << port << "</NewInternalPort>\r\n"
-       << "  <NewInternalClient>" << localIp << "</NewInternalClient>\r\n"
-       << "  <NewEnabled>1</NewEnabled>\r\n"
-       << "  <NewPortMappingDescription>cppshare</NewPortMappingDescription>\r\n"
-       << "  <NewLeaseDuration>3600</NewLeaseDuration>\r\n"
-       << "</u:AddPortMapping>\r\n"
-       << "</s:Body>\r\n"
-       << "</s:Envelope>\r\n";
-
-  std::string res = HttpPost(g_controlHost, g_controlPort, g_controlUrl,
-                             soapAction, body.str());
-
-  // 2. Modemin Dis (WAN) IP'sini Al
+  // 1. Modemin Dis (WAN) IP'sini Al
   std::string getIpAction = g_serviceType + "#GetExternalIPAddress";
-  std::string getIpBody =
-      "<?xml version=\"1.0\"?>\r\n"
-      "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
-      "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\r\n"
-      "<s:Body>\r\n"
-      "<u:GetExternalIPAddress xmlns:u=\"" +
-      g_serviceType +
-      "\">\r\n"
-      "</u:GetExternalIPAddress>\r\n"
-      "</s:Body>\r\n"
-      "</s:Envelope>\r\n";
+  std::ostringstream getIpBody;
+  getIpBody << "<?xml version=\"1.0\"?>\r\n"
+            << "<s:Envelope "
+               "xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+               "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/"
+               "\">\r\n"
+            << "<s:Body>\r\n"
+            << "<u:GetExternalIPAddress xmlns:u=\"" << g_serviceType
+            << "\">\r\n"
+            << "</u:GetExternalIPAddress>\r\n"
+            << "</s:Body>\r\n"
+            << "</s:Envelope>\r\n";
 
   std::string ipRes = HttpPost(g_controlHost, g_controlPort, g_controlUrl,
-                               getIpAction, getIpBody);
+                               getIpAction, getIpBody.str());
 
-  size_t ipStart = ipRes.find("<NewExternalIPAddress>");
-  size_t ipEnd = ipRes.find("</NewExternalIPAddress>");
-  if (ipStart != std::string::npos && ipEnd != std::string::npos) {
-    ipStart += 22; // "<NewExternalIPAddress>" uzunlugu
-    outPublicIp = ipRes.substr(ipStart, ipEnd - ipStart);
-    return true;
+  std::string parsedIp;
+  if (ParseXmlTag(ipRes, "NewExternalIPAddress", parsedIp) &&
+      !parsedIp.empty() && parsedIp != "0.0.0.0") {
+    outPublicIp = parsedIp;
+  }
+
+  // 2. Modeme Port Acma SOAP Emri Gonder (Cakisma olursa sonraki portlari dene)
+  std::string soapAction = g_serviceType + "#AddPortMapping";
+  uint16_t targetPort = inoutPort;
+
+  for (int attempt = 0; attempt < 10; attempt++) {
+    // Onceki cakismayi temizlemeyi dene
+    RemovePort(targetPort);
+
+    std::ostringstream body;
+    body << "<?xml version=\"1.0\"?>\r\n"
+         << "<s:Envelope "
+            "xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+            "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\r\n"
+         << "<s:Body>\r\n"
+         << "<u:AddPortMapping xmlns:u=\"" << g_serviceType << "\">\r\n"
+         << "  <NewRemoteHost></NewRemoteHost>\r\n"
+         << "  <NewExternalPort>" << targetPort << "</NewExternalPort>\r\n"
+         << "  <NewProtocol>UDP</NewProtocol>\r\n"
+         << "  <NewInternalPort>" << targetPort << "</NewInternalPort>\r\n"
+         << "  <NewInternalClient>" << localIp << "</NewInternalClient>\r\n"
+         << "  <NewEnabled>1</NewEnabled>\r\n"
+         << "  <NewPortMappingDescription>cppshare</"
+            "NewPortMappingDescription>\r\n"
+         << "  <NewLeaseDuration>0</NewLeaseDuration>\r\n"
+         << "</u:AddPortMapping>\r\n"
+         << "</s:Body>\r\n"
+         << "</s:Envelope>\r\n";
+
+    std::string res = HttpPost(g_controlHost, g_controlPort, g_controlUrl,
+                               soapAction, body.str());
+
+    if (res.find("AddPortMappingResponse") != std::string::npos ||
+        (res.find("200 OK") != std::string::npos &&
+         res.find("Fault") == std::string::npos)) {
+      inoutPort = targetPort;
+      return !outPublicIp.empty();
+    }
+
+    // Cakisma veya hata varsa bir sonraki portu dene
+    targetPort++;
   }
 
   return false;
 }
 
 void UPnP::RemovePort(uint16_t port) {
-  if (g_controlHost.empty())
+  if (g_controlHost.empty() || g_controlUrl.empty() || g_serviceType.empty())
     return;
 
   std::string soapAction = g_serviceType + "#DeletePortMapping";

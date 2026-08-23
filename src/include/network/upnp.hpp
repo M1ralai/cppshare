@@ -5,12 +5,13 @@
 #include <string>
 
 namespace UPnP {
-// Modeme otomatik olarak UPnP üzerinden UDP port yönlendirmesi yaptırır
-// ve modemin gerçek Dış (WAN) IP adresini döner
-bool ForwardPort(uint16_t port, const std::string &localIp,
+// Modeme dinamik UPnP XML kesfi (WANIPConnection veya WANPPPConnection)
+// uzerinden otomatik UDP port yonlendirmesi yaptirir ve WAN IP adresini alir.
+// Port cakismasi olursa inoutPort guncellenir.
+bool ForwardPort(uint16_t &inoutPort, const std::string &localIp,
                  std::string &outPublicIp);
 
-// Oturum bittiğinde port yönlendirmesini temizler
+// Oturum bittiginde port yonlendirmesini temizler
 void RemovePort(uint16_t port);
 } // namespace UPnP
 

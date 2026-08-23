@@ -21,6 +21,25 @@
 #include <vector>
 
 static std::string GetLocalIP() {
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd >= 0) {
+    struct sockaddr_in target {};
+    target.sin_family = AF_INET;
+    target.sin_port = htons(80);
+    inet_pton(AF_INET, "8.8.8.8", &target.sin_addr);
+    if (connect(fd, (struct sockaddr *)&target, sizeof(target)) == 0) {
+      struct sockaddr_in name {};
+      socklen_t namelen = sizeof(name);
+      if (getsockname(fd, (struct sockaddr *)&name, &namelen) == 0) {
+        char buf[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &name.sin_addr, buf, sizeof(buf));
+        close(fd);
+        return std::string(buf);
+      }
+    }
+    close(fd);
+  }
+
   struct ifaddrs *ifaddr = nullptr;
   if (getifaddrs(&ifaddr) == -1) {
     return "127.0.0.1";
@@ -142,6 +161,10 @@ static void HostLobby(uint16_t preferred_port = 9000,
     std::cout << "\n[*] Modeme UPnP port acma istegi gonderiliyor...\n";
     std::string upnpIp;
     if (UPnP::ForwardPort(port, localIp, upnpIp) && !upnpIp.empty()) {
+      if (listener.GetLocalPort() != port) {
+        listener.Bind(port);
+        listener.SetNonBlocking(true);
+      }
       roomIp = upnpIp;
       roomPort = port;
       upnp_active = true;
@@ -153,8 +176,8 @@ static void HostLobby(uint16_t preferred_port = 9000,
       uint16_t pubPort = 0;
       if (StunClient::GetPublicEndpoint(listener, pubIp, pubPort)) {
         roomIp = pubIp;
-        roomPort = pubPort;
-        std::cout << "[+] Dis IP: " << pubIp << " | Port: " << pubPort << "\n";
+        roomPort = port;
+        std::cout << "[+] Dis IP: " << pubIp << " | Port: " << port << "\n";
       } else {
         std::cout << "[-] STUN basarisiz, yerel ag IP'si kullanilacak.\n";
       }
@@ -339,7 +362,7 @@ int main(int argc, char *argv[]) {
       if (argc >= 3) {
         port = static_cast<uint16_t>(std::atoi(argv[2]));
       }
-      HostLobby(port, true);
+      HostLobby(port, false);
       return 0;
     } else if (std::strcmp(argv[1], "join") == 0) {
       if (argc < 3) {

@@ -316,8 +316,19 @@ void TestStunAndUPnP() {
               << std::endl;
   }
 
-  // UPnP RemovePort safety check (should not crash even if no router)
-  UPnP::RemovePort(23480);
+  // UPnP ForwardPort test
+  uint16_t testPort = 23485;
+  std::string upnpIp;
+  bool upnpOk = UPnP::ForwardPort(testPort, "192.168.1.38", upnpIp);
+  if (upnpOk) {
+    std::cout << "  -> UPnP ForwardPort Succeeded! WAN IP: " << upnpIp
+              << " Port: " << testPort << std::endl;
+    assert(!upnpIp.empty());
+    UPnP::RemovePort(testPort);
+    std::cout << "  -> UPnP RemovePort Succeeded!" << std::endl;
+  } else {
+    std::cout << "  -> UPnP skipped (no router with UPnP found)" << std::endl;
+  }
 
   conn.Close();
   std::cout << "[Test] STUN & UPnP Network Interfaces Passed!" << std::endl;
