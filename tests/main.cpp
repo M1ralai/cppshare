@@ -293,6 +293,36 @@ void TestTerminalEventWithRealUDPSocket() {
   std::cout << "[Test] TerminalEvent with Real UDP Socket Passed!" << std::endl;
 }
 
+#include "network/stun.hpp"
+#include "network/upnp.hpp"
+
+void TestStunAndUPnP() {
+  std::cout << "[Test] STUN & UPnP Network Interfaces..." << std::endl;
+
+  Connection conn;
+  assert(conn.Bind(23480));
+  conn.SetNonBlocking(true);
+
+  // STUN query against Google STUN server
+  std::string pubIp;
+  uint16_t pubPort = 0;
+  bool stunOk = StunClient::GetPublicEndpoint(conn, pubIp, pubPort);
+  if (stunOk) {
+    std::cout << "  -> STUN Succeeded: " << pubIp << ":" << pubPort << std::endl;
+    assert(!pubIp.empty());
+    assert(pubPort > 0);
+  } else {
+    std::cout << "  -> STUN skipped or no direct internet access in test environment"
+              << std::endl;
+  }
+
+  // UPnP RemovePort safety check (should not crash even if no router)
+  UPnP::RemovePort(23480);
+
+  conn.Close();
+  std::cout << "[Test] STUN & UPnP Network Interfaces Passed!" << std::endl;
+}
+
 int main() {
   TestTerminalEventPolling();
   TestNetworkReadEvent();
@@ -300,7 +330,8 @@ int main() {
   TestRealUDPConnection();
   TestPacketProtocol();
   TestTerminalEventWithRealUDPSocket();
-  std::cout << "\n>>> ALL 6 TEST SUITES PASSED SUCCESSFULLY! <<<\n"
+  TestStunAndUPnP();
+  std::cout << "\n>>> ALL 7 TEST SUITES PASSED SUCCESSFULLY! <<<\n"
             << std::endl;
   return 0;
 }

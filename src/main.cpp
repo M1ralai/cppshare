@@ -2,6 +2,7 @@
 #include "network/payload.hpp"
 #include "network/room_code.hpp"
 #include "network/stun.hpp"
+#include "network/upnp.hpp"
 #include "terminal/terminal.hpp"
 
 #include <arpa/inet.h>
@@ -113,7 +114,7 @@ static void HostLobby(uint16_t preferred_port = 9000,
   if (!skip_network_choice) {
     std::cout << "\n\033[1;36mBaglanti Turu Secin:\033[0m\n";
     std::cout << " [1] Yerel Ag / LAN (Ayni Wi-Fi / Localhost)\n";
-    std::cout << " [2] Internet / Dunya Geneli (STUN)\n";
+    std::cout << " [2] Internet / Dunya Geneli (UPnP Otomatik Port / STUN)\n";
     std::cout << " Secim [1-2, Varsayilan: 1]: ";
 
     std::string line;
@@ -135,16 +136,28 @@ static void HostLobby(uint16_t preferred_port = 9000,
 
   std::string roomIp = localIp;
   uint16_t roomPort = port;
+  bool upnp_active = false;
 
   if (netType == 2) {
-    std::cout << "[*] Google STUN sunucusuna baglaniliyor...\n";
-    std::string pubIp;
-    uint16_t pubPort = 0;
-    if (StunClient::GetPublicEndpoint(listener, pubIp, pubPort)) {
-      roomIp = pubIp;
-      roomPort = pubPort;
+    std::cout << "\n[*] Modeme UPnP port acma istegi gonderiliyor...\n";
+    std::string upnpIp;
+    if (UPnP::ForwardPort(port, localIp, upnpIp) && !upnpIp.empty()) {
+      roomIp = upnpIp;
+      roomPort = port;
+      upnp_active = true;
+      std::cout << "[+] BASARILI! Modemden UDP " << port
+                << " portu otomatik acildi! (WAN IP: " << upnpIp << ")\n";
     } else {
-      std::cout << "[-] STUN basarisiz, yerel ag IP'si kullanilacak.\n";
+      std::cout << "[-] Modem UPnP'ye izin vermedi, Google STUN deneniyor...\n";
+      std::string pubIp;
+      uint16_t pubPort = 0;
+      if (StunClient::GetPublicEndpoint(listener, pubIp, pubPort)) {
+        roomIp = pubIp;
+        roomPort = pubPort;
+        std::cout << "[+] Dis IP: " << pubIp << " | Port: " << pubPort << "\n";
+      } else {
+        std::cout << "[-] STUN basarisiz, yerel ag IP'si kullanilacak.\n";
+      }
     }
   }
 
@@ -208,7 +221,10 @@ static void HostLobby(uint16_t preferred_port = 9000,
             if (found) {
               JoinAcceptPacket accept{PacketType::JOIN_ACCEPT, existing_id,
                                       ws.ws_row, ws.ws_col};
-              listener.SendTo(senderIp, senderPort, &accept, sizeof(accept));
+              for (int burst = 0; burst < 3; burst++) {
+                listener.SendTo(senderIp, senderPort, &accept, sizeof(accept));
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+              }
             } else {
               PeerInfo peer;
               peer.ip = senderIp;
@@ -219,7 +235,10 @@ static void HostLobby(uint16_t preferred_port = 9000,
 
               JoinAcceptPacket accept{PacketType::JOIN_ACCEPT, peer.clientId,
                                       ws.ws_row, ws.ws_col};
-              listener.SendTo(senderIp, senderPort, &accept, sizeof(accept));
+              for (int burst = 0; burst < 3; burst++) {
+                listener.SendTo(senderIp, senderPort, &accept, sizeof(accept));
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+              }
               state_changed = true;
             }
           }
@@ -253,6 +272,9 @@ static void HostLobby(uint16_t preferred_port = 9000,
       for (const auto &c : connected_clients) {
         listener.SendTo(c.ip, c.port, &disc, sizeof(disc));
       }
+      if (upnp_active) {
+        UPnP::RemovePort(port);
+      }
       return;
     }
   }
@@ -262,6 +284,10 @@ static void HostLobby(uint16_t preferred_port = 9000,
   write(STDOUT_FILENO, "\033[2J\033[H", 7);
   Terminal terminal(port, connected_clients, false);
   terminal.EventPoll();
+
+  if (upnp_active) {
+    UPnP::RemovePort(port);
+  }
 }
 
 static void JoinLobby(const std::string &preset_target = "") {

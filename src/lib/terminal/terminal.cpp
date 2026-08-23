@@ -361,48 +361,79 @@ Terminal::Terminal(uint16_t listen_port,
   }
 }
 
+#include "network/stun.hpp"
+
 Terminal::Terminal(const std::string &host_ip, uint16_t host_port,
                    uint16_t local_port)
     : fd(-1), child_pid(-1), running(false), mode(TerminalMode::Client),
       next_client_id(0), accepting_clients(false), host_ip(host_ip),
       host_port(host_port), my_client_id(0) {
-  if (!this->connection.Bind(local_port)) {
+  uint16_t port = local_port;
+  while (!this->connection.Bind(port) && port < local_port + 20) {
+    port++;
+  }
+  if (!this->connection.IsOpen()) {
     fprintf(stderr, "[Client] Port %u'a bağlanılamadı.\n", local_port);
     return;
   }
   this->connection.SetNonBlocking(true);
+
+  // İstemci tarafı STUN ile kendi NAT portunu ısıtır / delik açar
+  std::string myPubIp;
+  uint16_t myPubPort = 0;
+  StunClient::GetPublicEndpoint(this->connection, myPubIp, myPubPort);
+
   SetupRawMode(this->setting);
   JoinRequestPacket join{};
   join.type = PacketType::JOIN_REQUEST;
   join.protocolVersion = CPPSHARE_PROTOCOL_VERSION;
-  this->connection.SendTo(host_ip, host_port, &join, sizeof(join));
+
   uint8_t buf[2048];
   std::string sender_ip;
   uint16_t sender_port = 0;
   bool accepted = false;
-  for (int attempt = 0; attempt < 40; ++attempt) {
-    ssize_t n =
-        this->connection.ReceiveFrom(buf, sizeof(buf), sender_ip, sender_port);
-    if (n >= static_cast<ssize_t>(sizeof(PacketHeader))) {
-      auto *hdr = reinterpret_cast<PacketHeader *>(buf);
-      if (hdr->type == PacketType::JOIN_ACCEPT &&
-          n >= static_cast<ssize_t>(sizeof(JoinAcceptPacket))) {
-        auto *accept = reinterpret_cast<JoinAcceptPacket *>(buf);
-        this->my_client_id = accept->assignedClientId;
-        struct winsize ws{};
-        ws.ws_row = accept->rows;
-        ws.ws_col = accept->cols;
-        fprintf(stderr, "\033[8;%d;%dt", ws.ws_row, ws.ws_col);
-        accepted = true;
-        break;
-      } else if (hdr->type == PacketType::JOIN_REFUSE) {
-        fprintf(stderr, "[Client] Bağlantı reddedildi.\n");
-        EmergencyTerminalRestore();
-        return;
-      }
+
+  // 10 saniye boyunca (100 deneme x 100ms) delme ve katılma paketleri gönder
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    this->connection.SendTo(this->host_ip, this->host_port, &join,
+                            sizeof(join));
+    if (this->host_ip != "127.0.0.1") {
+      this->connection.SendTo("127.0.0.1", this->host_port, &join,
+                              sizeof(join));
     }
-    usleep(50000);
+
+    for (int check = 0; check < 5; ++check) {
+      ssize_t n = this->connection.ReceiveFrom(buf, sizeof(buf), sender_ip,
+                                              sender_port);
+      if (n >= static_cast<ssize_t>(sizeof(PacketHeader))) {
+        auto *hdr = reinterpret_cast<PacketHeader *>(buf);
+        if (hdr->type == PacketType::JOIN_ACCEPT &&
+            n >= static_cast<ssize_t>(sizeof(JoinAcceptPacket))) {
+          auto *accept = reinterpret_cast<JoinAcceptPacket *>(buf);
+          this->my_client_id = accept->assignedClientId;
+          struct winsize ws{};
+          ws.ws_row = accept->rows;
+          ws.ws_col = accept->cols;
+          fprintf(stderr, "\033[8;%d;%dt", ws.ws_row, ws.ws_col);
+          if (!sender_ip.empty()) {
+            this->host_ip = sender_ip;
+            this->host_port = (sender_port == 0) ? this->host_port : sender_port;
+          }
+          accepted = true;
+          break;
+        } else if (hdr->type == PacketType::JOIN_REFUSE) {
+          fprintf(stderr, "[Client] Bağlantı reddedildi.\n");
+          EmergencyTerminalRestore();
+          return;
+        }
+      }
+      usleep(20000);
+    }
+
+    if (accepted)
+      break;
   }
+
   if (!accepted) {
     fprintf(stderr, "[Client] Zaman aşımı, Host'a ulaşılamadı.\n");
     EmergencyTerminalRestore();
@@ -578,7 +609,10 @@ void Terminal::HandleJoinRequest(const std::string &ip, uint16_t port,
         accept.rows = ws.ws_row;
         accept.cols = ws.ws_col;
       }
-      this->connection.SendTo(ip, port, &accept, sizeof(accept));
+      for (int burst = 0; burst < 3; burst++) {
+        this->connection.SendTo(ip, port, &accept, sizeof(accept));
+        usleep(5000);
+      }
       return;
     }
   }
@@ -596,7 +630,10 @@ void Terminal::HandleJoinRequest(const std::string &ip, uint16_t port,
     accept.rows = ws.ws_row;
     accept.cols = ws.ws_col;
   }
-  this->connection.SendTo(ip, port, &accept, sizeof(accept));
+  for (int burst = 0; burst < 3; burst++) {
+    this->connection.SendTo(ip, port, &accept, sizeof(accept));
+    usleep(5000);
+  }
   fprintf(stderr,
           "\r\n[Host] Yeni client bağlandı: %s:%u (id=%u). Toplam: %zu\r\n",
           ip.c_str(), port, peer.clientId, this->clients.size());
